@@ -12,6 +12,7 @@ build/
 # Virtual environments
 .env
 .venv/
+.uv-cache/
 *.log
 .DS_Store
 .claude.md
@@ -20,4 +21,6 @@ CLAUDE.md
 docs/*
 .gitignore
 playground/*
+scratch/*
 tests/fixtures/captured/*
+!tests/fixtures/captured/poc_walk_run.json
