@@ -16,7 +16,6 @@ build/
 *.log
 .DS_Store
 .claude.md
-CLAUDE.md
 .mcp.json
 docs/*
 .gitignore
