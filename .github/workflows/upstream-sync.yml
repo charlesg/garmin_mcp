@@ -1,0 +1,27 @@
+name: Upstream sync PR
+
+on:
+  schedule:
+    - cron: "0 12 * * 1" # Mondays 12:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Open a PR if upstream has new commits
+        run: |
+          ahead=$(gh api "repos/$GH_REPO/compare/main...Taxuspt:main" --jq .ahead_by)
+          open=$(gh api "repos/$GH_REPO/pulls?state=open&head=Taxuspt:main&base=main" --jq length)
+          if [ "$ahead" -gt 0 ] && [ "$open" -eq 0 ]; then
+            gh pr create --base main --head Taxuspt:main \
+              --title "Sync with upstream" \
+              --body "New commits from Taxuspt/garmin_mcp. Review, then use a merge commit."
+          fi
