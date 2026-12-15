@@ -21,7 +21,7 @@ jobs:
           ahead=$(gh api "repos/$GH_REPO/compare/main...Taxuspt:main" --jq .ahead_by)
           open=$(gh api "repos/$GH_REPO/pulls?state=open&head=Taxuspt:main&base=main" --jq length)
           if [ "$ahead" -gt 0 ] && [ "$open" -eq 0 ]; then
-            gh pr create --base main --head Taxuspt:main \
+            gh pr create --base main --head Taxuspt:main --no-maintainer-edit \
               --title "Sync with upstream" \
               --body "New commits from Taxuspt/garmin_mcp. Review, then use a merge commit."
           fi
