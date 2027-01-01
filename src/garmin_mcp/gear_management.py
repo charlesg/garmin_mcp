@@ -6,6 +6,9 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Union
 
+from garmin_mcp.ids import validate_id
+from garmin_mcp.request_errors import should_stop
+
 # The garmin_client will be set by the main file
 garmin_client = None
 logger = logging.getLogger(__name__)
@@ -147,6 +150,7 @@ def register_tools(app):
             curated_gear = []
             active_count = 0
             retired_count = 0
+            stats_stop: Optional[Exception] = None
 
             for g in gear_list:
                 uuid = g.get("uuid")
@@ -180,11 +184,15 @@ def register_tools(app):
                     gear_item["is_default_for"] = defaults_by_uuid[uuid]
 
                 # 5. Get stats if requested
-                if include_stats:
+                if include_stats and stats_stop is not None:
+                    gear_item["stats_error"] = f"Not requested after: {stats_stop}"
+                elif include_stats:
                     try:
                         stats = garmin_client.get_gear_stats(uuid)
                     except Exception as exc:
                         gear_item["stats_error"] = str(exc)
+                        if should_stop(exc):
+                            stats_stop = exc
                     else:
                         if stats:
                             distance = stats.get("totalDistance")
@@ -239,6 +247,7 @@ def register_tools(app):
             gear_uuid: UUID of the gear to add (get from get_gear)
         """
         try:
+            validate_id(gear_uuid, "gear_uuid")
             garmin_client.add_gear_to_activity(gear_uuid, activity_id)
 
             return json.dumps(
@@ -269,6 +278,7 @@ def register_tools(app):
             gear_uuid: UUID of the gear to remove
         """
         try:
+            validate_id(gear_uuid, "gear_uuid")
             garmin_client.remove_gear_from_activity(gear_uuid, activity_id)
 
             return json.dumps(

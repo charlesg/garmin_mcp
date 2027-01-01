@@ -5,6 +5,7 @@ Tests all 22 health and wellness tools using FastMCP integration with mocked Gar
 """
 import datetime
 import json
+from zoneinfo import ZoneInfo
 
 import pytest
 from unittest.mock import Mock
@@ -77,8 +78,8 @@ async def test_get_stats_range_tool(app_with_health_wellness, mock_garmin_client
     "values" list keyed by calendarDate; a day with no device data (e.g. a
     future date) is simply absent from that list rather than null/zeroed.
     """
-    today = datetime.date.today().isoformat()
-    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    yesterday = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=1)).isoformat()
     calories_resp = {
         "values": [
             {
@@ -120,6 +121,98 @@ async def test_get_stats_range_tool(app_with_health_wellness, mock_garmin_client
     assert today_entry["steps"] is None  # no STEPS entry for today yet
     assert today_entry["has_data"] is True
     assert today_entry["is_partial"] is True
+
+
+# These zones are 26 hours apart, so they never share a calendar date and at
+# least one of them is on a different date than the host.
+@pytest.fixture(params=["Etc/GMT-14", "Etc/GMT+12"])
+def user_zone(request):
+    return ZoneInfo(request.param)
+
+
+@pytest.fixture(params=["GARMIN_TZ", "profile"])
+def user_today(request, user_zone, monkeypatch, mock_garmin_client):
+    """Today's date for a user whose zone differs from the host's."""
+    if request.param == "GARMIN_TZ":
+        monkeypatch.setenv("GARMIN_TZ", str(user_zone))
+    else:
+        mock_garmin_client.now = lambda: datetime.datetime.now(user_zone)
+    return datetime.datetime.now(user_zone).date()
+
+
+@pytest.mark.asyncio
+async def test_get_stats_range_flags_the_users_today_as_partial(
+    app_with_health_wellness, mock_garmin_client, user_today
+):
+    days = [(user_today + datetime.timedelta(days=n)).isoformat() for n in (-1, 0)]
+    mock_garmin_client.connectapi.side_effect = [
+        {"values": [{"calendarDate": d, "values": {"totalCalories": 2000}} for d in days]},
+        {"values": []},
+    ]
+
+    result = await app_with_health_wellness.call_tool(
+        "get_stats_range", {"start_date": days[0], "end_date": days[1]}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert [d["is_partial"] for d in data["days"]] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_get_energy_balance_excludes_the_users_partial_today(
+    app_with_health_wellness, mock_garmin_client, user_today
+):
+    yesterday = (user_today - datetime.timedelta(days=1)).isoformat()
+    today = user_today.isoformat()
+    mock_garmin_client.connectapi.side_effect = [
+        _energy_balance_intake_resp([(yesterday, 2000, 5), (today, 400, 1)]),
+        _energy_balance_calories_resp([(yesterday, 2600), (today, 900)]),
+    ]
+    mock_garmin_client.get_body_composition.return_value = {"dateWeightList": []}
+
+    result = await app_with_health_wellness.call_tool(
+        "get_energy_balance", {"start_date": yesterday, "end_date": today}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["intake"]["mean_calories_per_day"] == 2000
+    assert data["intake"]["days_excluded_partial"] == 1
+    assert data["expenditure_garmin"]["mean_total_calories_per_day"] == 2600
+
+
+@pytest.mark.asyncio
+async def test_get_recovery_time_remaining_defaults_to_the_users_today(
+    app_with_health_wellness, mock_garmin_client, user_today
+):
+    mock_garmin_client.get_training_readiness.return_value = []
+    mock_garmin_client.get_morning_training_readiness.return_value = None
+    mock_garmin_client.get_activities.return_value = [
+        {"beginTimestamp": 1767225600000, "duration": 3600, "recoveryTime": 600}
+    ]
+
+    result = await app_with_health_wellness.call_tool("get_recovery_time_remaining", {})
+
+    mock_garmin_client.get_training_readiness.assert_called_once_with(user_today.isoformat())
+    # The activity estimate is only offered when the date counts as today.
+    assert json.loads(result[0][0].text)["source"] == "recent_activity"
+
+
+@pytest.mark.asyncio
+async def test_get_stats_range_with_invalid_garmin_tz_uses_the_host_date(
+    app_with_health_wellness, mock_garmin_client, monkeypatch
+):
+    monkeypatch.setenv("GARMIN_TZ", "Not/AZone")
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    mock_garmin_client.connectapi.side_effect = [
+        {"values": [{"calendarDate": today, "values": {"totalCalories": 900}}]},
+        {"values": []},
+    ]
+
+    result = await app_with_health_wellness.call_tool(
+        "get_stats_range", {"start_date": today, "end_date": today}
+    )
+
+    assert json.loads(result[0][0].text)["days"][0]["is_partial"] is True
 
 
 @pytest.mark.asyncio
@@ -288,9 +381,9 @@ async def test_get_energy_balance_excludes_partial_and_no_data_days(
     fixed-2024-date tests never touched (since "today" never equals a
     hardcoded past date).
     """
-    today = datetime.date.today().isoformat()
-    no_device_data_date = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
-    complete_date = (datetime.date.today() - datetime.timedelta(days=2)).isoformat()
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    no_device_data_date = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=1)).isoformat()
+    complete_date = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=2)).isoformat()
 
     mock_garmin_client.connectapi.side_effect = [
         _energy_balance_intake_resp([
@@ -326,7 +419,7 @@ async def test_get_energy_balance_excludes_partial_and_no_data_days(
 async def test_get_energy_balance_partial_intake_does_not_bias_derived_tdee(
     app_with_health_wellness, mock_garmin_client
 ):
-    today = datetime.date.today()
+    today = datetime.datetime.now(datetime.timezone.utc).date()
     start = today - datetime.timedelta(days=24)
     mock_garmin_client.connectapi.side_effect = [
         _energy_balance_intake_resp([
@@ -355,7 +448,7 @@ async def test_get_energy_balance_partial_intake_does_not_bias_derived_tdee(
 async def test_get_energy_balance_excludes_future_days_from_both_means(
     app_with_health_wellness, mock_garmin_client
 ):
-    today = datetime.date.today()
+    today = datetime.datetime.now(datetime.timezone.utc).date()
     start = today - datetime.timedelta(days=2)
     yesterday = today - datetime.timedelta(days=1)
     tomorrow = today + datetime.timedelta(days=1)
@@ -398,7 +491,7 @@ async def test_get_energy_balance_excludes_future_days_from_both_means(
 async def test_get_energy_balance_future_only_does_not_treat_planned_data_as_usable(
     app_with_health_wellness, mock_garmin_client
 ):
-    tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    tomorrow = (datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=1)).isoformat()
     mock_garmin_client.connectapi.side_effect = [
         _energy_balance_intake_resp([(tomorrow, 2000, 5)]),
         _energy_balance_calories_resp([(tomorrow, 2500)]),
@@ -1446,11 +1539,10 @@ async def test_get_morning_training_readiness_tool(app_with_health_wellness, moc
 async def test_get_morning_training_readiness_recovery_reached_zero(
     app_with_health_wellness, mock_garmin_client
 ):
-    """REACHED_ZERO means the recovery clock has drained even though Garmin
-    keeps the last assigned minutes in recoveryTime."""
+    """A drained clock still reads 0 h."""
     mock_garmin_client.get_morning_training_readiness.return_value = {
         **MOCK_MORNING_TRAINING_READINESS,
-        "recoveryTime": 106,
+        "recoveryTime": 1,
         "recoveryTimeChangePhrase": "REACHED_ZERO",
     }
 
@@ -1461,6 +1553,28 @@ async def test_get_morning_training_readiness_recovery_reached_zero(
 
     data = json.loads(result[0][0].text)
     assert data["recovery_time_hours"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_get_morning_training_readiness_keeps_value_behind_stale_reached_zero(
+    app_with_health_wellness, mock_garmin_client
+):
+    """#491: a post-workout snapshot keeps REACHED_ZERO from before the reset."""
+    mock_garmin_client.get_morning_training_readiness.return_value = {
+        **MOCK_MORNING_TRAINING_READINESS,
+        "inputContext": "AFTER_POST_EXERCISE_RESET",
+        "recoveryTime": 1222,
+        "recoveryTimeFactorPercent": 67,
+        "recoveryTimeChangePhrase": "REACHED_ZERO",
+    }
+
+    result = await app_with_health_wellness.call_tool(
+        "get_morning_training_readiness",
+        {"date": "2024-01-15"}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["recovery_time_hours"] == 20.4
 
 
 # Error handling tests
@@ -1647,6 +1761,35 @@ async def test_get_recovery_time_remaining_from_readiness(
 
 
 @pytest.mark.asyncio
+async def test_get_recovery_time_remaining_ignores_stale_reached_zero_phrase(
+    app_with_health_wellness, mock_garmin_client
+):
+    """#491: the watch showed ~20 h after a swim while the MCP reported 0.0."""
+    mock_garmin_client.get_training_readiness.return_value = [
+        {
+            "calendarDate": "2026-10-31",
+            "timestampLocal": "2026-10-31T17:35:03",
+            "inputContext": "AFTER_POST_EXERCISE_RESET",
+            "recoveryTime": 1222,
+            "recoveryTimeFactorPercent": 67,
+            "recoveryTimeChangePhrase": "REACHED_ZERO",
+            "score": 61,
+            "level": "MODERATE",
+        }
+    ]
+
+    result = await app_with_health_wellness.call_tool(
+        "get_recovery_time_remaining",
+        {"date": "2026-10-31"},
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["remaining_hours"] == 20.4
+    assert data["state"] == "recovering"
+    assert data["change_phrase"] == "REACHED_ZERO"
+
+
+@pytest.mark.asyncio
 async def test_get_recovery_time_remaining_unavailable(
     app_with_health_wellness, mock_garmin_client
 ):
@@ -1801,3 +1944,351 @@ async def test_training_readiness_empty_dictionary_remains_no_data(
     mock_garmin_client.get_training_readiness.return_value = {}
     result = await app_with_health_wellness.call_tool("get_training_readiness", {"date": "2024-01-15"})
     assert result[0][0].text == "No training readiness data found for 2024-01-15"
+
+
+def _lifestyle_day(date, filled=True):
+    """dailyLog response in the shape the live API returns (2026-11)."""
+    if not filled:
+        return {
+            "calendarDate": date,
+            "dailyLogsReport": [
+                {"behaviourId": 2, "name": "Morning Caffeine", "category": "LIFESTYLE",
+                 "measurementType": "QUANTITY", "calendarDate": date,
+                 "details": [{"subTypeId": 1, "subTypeName": "COFFEE"},
+                             {"subTypeId": 2, "subTypeName": "TEA"}]},
+                {"behaviourId": 35, "name": "Illness", "category": "LIFE_STATUS",
+                 "measurementType": "NONE", "calendarDate": date},
+            ],
+        }
+    return {
+        "calendarDate": date,
+        "dailyLogsReport": [
+            {"behaviourId": 1, "name": "Alcohol", "category": "LIFESTYLE",
+             "measurementType": "QUANTITY", "calendarDate": date, "logStatus": "NO"},
+            {"behaviourId": 2, "name": "Morning Caffeine", "category": "LIFESTYLE",
+             "measurementType": "QUANTITY", "calendarDate": date, "logStatus": "YES",
+             "details": [{"subTypeId": 1, "subTypeName": "COFFEE", "amount": 2}]},
+            {"behaviourId": 100001, "name": "Evening Stretching", "category": "CUSTOM",
+             "measurementType": "NONE", "calendarDate": date, "logStatus": "YES"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_lifestyle_logging_range_compacts_days(app_with_health_wellness, mock_garmin_client):
+    """Only YES behaviours with amounts are kept; unfilled days go to not_logged"""
+    mock_garmin_client.get_lifestyle_logging_data.side_effect = lambda d: _lifestyle_day(
+        d, filled=d != "2026-11-14"
+    )
+
+    result = await app_with_health_wellness.call_tool(
+        "get_lifestyle_logging_range",
+        {"start_date": "2026-11-13", "end_date": "2026-11-14"},
+    )
+    data = json.loads(result[0][0].text if isinstance(result, tuple) else result[0].text)
+
+    assert data["not_logged"] == ["2026-11-14"]
+    assert data["days"] == [
+        {
+            "date": "2026-11-13",
+            "yes": [
+                {"name": "Morning Caffeine", "category": "LIFESTYLE", "amounts": {"COFFEE": 2}},
+                {"name": "Evening Stretching", "category": "CUSTOM"},
+            ],
+        }
+    ]
+    assert mock_garmin_client.get_lifestyle_logging_data.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail", [{"amount": 3}, {"subTypeName": None, "amount": 3}])
+async def test_get_lifestyle_logging_range_amount_without_sub_type(
+    app_with_health_wellness, mock_garmin_client, detail
+):
+    """A quantity without a sub-type is reported as "amount", not "null\""""
+    mock_garmin_client.get_lifestyle_logging_data.return_value = {
+        "dailyLogsReport": [
+            {"name": "Water", "category": "CUSTOM", "logStatus": "YES", "details": [detail]}
+        ]
+    }
+
+    result = await app_with_health_wellness.call_tool(
+        "get_lifestyle_logging_range",
+        {"start_date": "2026-11-13", "end_date": "2026-11-13"},
+    )
+    data = json.loads(result[0][0].text if isinstance(result, tuple) else result[0].text)
+
+    assert data["days"][0]["yes"][0]["amounts"] == {"amount": 3}
+
+
+@pytest.mark.asyncio
+async def test_get_lifestyle_logging_range_include_no(app_with_health_wellness, mock_garmin_client):
+    """include_no adds the behaviours explicitly marked NO"""
+    mock_garmin_client.get_lifestyle_logging_data.side_effect = _lifestyle_day
+
+    result = await app_with_health_wellness.call_tool(
+        "get_lifestyle_logging_range",
+        {"start_date": "2026-11-13", "end_date": "2026-11-13", "include_no": True},
+    )
+    data = json.loads(result[0][0].text if isinstance(result, tuple) else result[0].text)
+
+    assert data["days"][0]["no"] == ["Alcohol"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start, end, message",
+    [
+        ("2026-11-14", "2026-11-13", "must not be before"),
+        ("2026-01-01", "2026-12-31", "at most 90 days"),
+        ("14/11/2026", "2026-11-14", "YYYY-MM-DD"),
+    ],
+)
+async def test_get_lifestyle_logging_range_rejects_bad_ranges(
+    app_with_health_wellness, mock_garmin_client, start, end, message
+):
+    """Invalid ranges are rejected before any API call"""
+    result = await app_with_health_wellness.call_tool(
+        "get_lifestyle_logging_range", {"start_date": start, "end_date": end}
+    )
+    text = result[0][0].text if isinstance(result, tuple) else result[0].text
+
+    assert message in text
+    mock_garmin_client.get_lifestyle_logging_data.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_lifestyle_logging_range_exception(app_with_health_wellness, mock_garmin_client):
+    """A failed request stops the range and names the failed date"""
+    mock_garmin_client.get_lifestyle_logging_data.side_effect = [
+        _lifestyle_day("2026-11-13"),
+        Exception("API Error"),
+    ]
+
+    result = await app_with_health_wellness.call_tool(
+        "get_lifestyle_logging_range",
+        {"start_date": "2026-11-13", "end_date": "2026-11-14"},
+    )
+    text = result[0][0].text if isinstance(result, tuple) else result[0].text
+
+    assert text == "Error retrieving lifestyle logging data for 2026-11-14: API Error"
+
+
+LIFESTYLE_DATE = "2026-11-13"
+
+
+class _LifestyleLog:
+    """Garmin's behaviours and daily log, in the shapes the live API returns."""
+
+    def __init__(self, client):
+        self.entries = {1: {"logStatus": "NO"}, 35: {}, 100002: {}}
+        self.writes = []
+        client.get_lifestyle_behaviors.side_effect = self.behaviors
+        client.get_lifestyle_logging_data.side_effect = self.daily_log
+        client.log_lifestyle_behavior.side_effect = self.log
+        client.clear_lifestyle_behavior_log.side_effect = self.clear
+
+    def behaviors(self, date):
+        return [
+            {"behaviourId": 1, "name": "Alcohol", "category": "LIFESTYLE",
+             "measurementType": "QUANTITY", "tracked": True,
+             "subTypes": [{"subTypeId": 4, "name": "BEER"}, {"subTypeId": 5, "name": "WINE"}]},
+            {"behaviourId": 35, "name": "Illness", "category": "LIFE_STATUS",
+             "measurementType": "NONE", "tracked": True, "subTypes": None},
+            {"behaviourId": 100002, "name": "Glasses of water", "category": "CUSTOM",
+             "measurementType": "QUANTITY", "tracked": True, "subTypes": None},
+            {"behaviourId": 7, "name": "Travel", "category": "LIFESTYLE",
+             "measurementType": "NONE", "tracked": False, "subTypes": None},
+        ]
+
+    def daily_log(self, date):
+        return {
+            "calendarDate": date,
+            "dailyLogsReport": [{"behaviourId": i, **e} for i, e in self.entries.items()],
+        }
+
+    def log(self, behavior_id, date, logged, amount, sub_type_amounts):
+        self.writes.append(("log", behavior_id, date))
+        entry = {"logStatus": "YES" if logged else "NO"}
+        if amount is not None:
+            entry["details"] = [{"amount": amount}]
+        elif sub_type_amounts:
+            entry["details"] = [
+                {"subTypeId": int(k), "subTypeName": "", "amount": v}
+                for k, v in sub_type_amounts.items()
+            ]
+        self.entries[behavior_id] = entry
+
+    def clear(self, behavior_id, date):
+        self.writes.append(("clear", behavior_id, date))
+        self.entries[behavior_id] = {}
+
+
+@pytest.fixture
+def lifestyle(mock_garmin_client):
+    return _LifestyleLog(mock_garmin_client)
+
+
+async def _lifestyle_call(app, tool, **arguments):
+    result = await app.call_tool(tool, {"date": LIFESTYLE_DATE, **arguments})
+    return result[0][0].text if isinstance(result, tuple) else result[0].text
+
+
+@pytest.mark.asyncio
+async def test_get_lifestyle_behaviors(app_with_health_wellness, lifestyle):
+    """Tracked behaviours come with their type and sub-type IDs"""
+    tracked = json.loads(await _lifestyle_call(app_with_health_wellness, "get_lifestyle_behaviors"))
+    every = json.loads(
+        await _lifestyle_call(app_with_health_wellness, "get_lifestyle_behaviors", tracked_only=False)
+    )
+
+    assert tracked[0] == {
+        "behavior_id": 1, "name": "Alcohol", "category": "LIFESTYLE",
+        "type": "QUANTITY", "tracked": True,
+        "sub_types": [{"sub_type_id": 4, "name": "BEER"}, {"sub_type_id": 5, "name": "WINE"}],
+    }
+    assert [b["behavior_id"] for b in tracked] == [1, 35, 100002]
+    assert [b["behavior_id"] for b in every] == [1, 35, 100002, 7]
+
+
+@pytest.mark.asyncio
+async def test_get_lifestyle_behaviors_exception(app_with_health_wellness, mock_garmin_client):
+    mock_garmin_client.get_lifestyle_behaviors.side_effect = Exception("API Error")
+
+    text = await _lifestyle_call(app_with_health_wellness, "get_lifestyle_behaviors")
+
+    assert text == "Error retrieving lifestyle behaviors: API Error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments, before, saved",
+    [
+        ({"behavior_id": 35, "logged": True}, "NOT_RECORDED", {"status": "YES"}),
+        ({"behavior_id": "35", "logged": False}, "NOT_RECORDED", {"status": "NO"}),
+        ({"behavior_id": 100002, "logged": True, "amount": 3}, "NOT_RECORDED",
+         {"status": "YES", "amounts": {"amount": 3}}),
+        ({"behavior_id": 1, "logged": True, "sub_type_amounts": {"4": 2, "5": 1}}, "NO",
+         {"status": "YES", "amounts": {"4": 2, "5": 1}}),
+    ],
+)
+async def test_log_lifestyle_behavior_reads_back(
+    app_with_health_wellness, lifestyle, arguments, before, saved
+):
+    """A yes, a no and both kinds of count are saved, and nothing else changes"""
+    others = {i: e for i, e in lifestyle.entries.items() if i != int(arguments["behavior_id"])}
+
+    data = json.loads(
+        await _lifestyle_call(app_with_health_wellness, "log_lifestyle_behavior", **arguments)
+    )
+
+    assert data["verified"] is True
+    assert data["before"] == {"status": before}
+    assert data["saved"] == saved
+    assert lifestyle.writes == [("log", int(arguments["behavior_id"]), LIFESTYLE_DATE)]
+    assert others.items() <= lifestyle.entries.items()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments, message",
+    [
+        ({"behavior_id": 999, "logged": True}, "No behavior with ID 999"),
+        ({"behavior_id": 7, "logged": True}, "Travel is not tracked"),
+        ({"behavior_id": 35, "logged": True, "amount": 1}, "takes no amount"),
+        ({"behavior_id": 35, "logged": False, "amount": 1}, "only be given with logged=true"),
+        ({"behavior_id": 100002, "logged": True}, "give amount"),
+        ({"behavior_id": 1, "logged": True}, "give sub_type_amounts"),
+        ({"behavior_id": 1, "logged": True, "amount": 2}, "give sub_type_amounts"),
+        ({"behavior_id": 1, "logged": True, "sub_type_amounts": {"9": 1}}, "no sub-type 9"),
+    ],
+)
+async def test_log_lifestyle_behavior_refuses_before_writing(
+    app_with_health_wellness, lifestyle, arguments, message
+):
+    data = json.loads(
+        await _lifestyle_call(app_with_health_wellness, "log_lifestyle_behavior", **arguments)
+    )
+
+    assert message in data["message"]
+    assert data["write_committed"] is False
+    assert lifestyle.writes == []
+
+
+@pytest.mark.asyncio
+async def test_log_lifestyle_behavior_failed_write(
+    app_with_health_wellness, lifestyle, mock_garmin_client
+):
+    """A timeout after sending may have saved the entry, and is not repeated"""
+    mock_garmin_client.log_lifestyle_behavior.side_effect = TimeoutError("timed out")
+
+    data = json.loads(
+        await _lifestyle_call(
+            app_with_health_wellness, "log_lifestyle_behavior", behavior_id=35, logged=True
+        )
+    )
+
+    assert data["write_committed"] == "unknown"
+    assert "get_lifestyle_logging_data" in data["hint"]
+    mock_garmin_client.log_lifestyle_behavior.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_log_lifestyle_behavior_unconfirmed(
+    app_with_health_wellness, lifestyle, mock_garmin_client
+):
+    """An accepted write is not reported as failed or as verified without proof"""
+    log = lifestyle.daily_log(LIFESTYLE_DATE)
+    mock_garmin_client.get_lifestyle_logging_data.side_effect = [log, log, log, Exception("down")]
+
+    differs = json.loads(
+        await _lifestyle_call(
+            app_with_health_wellness, "log_lifestyle_behavior", behavior_id=35, logged=True
+        )
+    )
+    unread = json.loads(
+        await _lifestyle_call(
+            app_with_health_wellness, "log_lifestyle_behavior", behavior_id=35, logged=True
+        )
+    )
+
+    assert (differs["write_committed"], differs["verified"]) == (True, False)
+    assert differs["saved"] == {"status": "NOT_RECORDED"}
+    assert (unread["write_committed"], unread["verified"]) == (True, False)
+    assert unread["confirmation_error"] == "down"
+
+
+@pytest.mark.asyncio
+async def test_clear_lifestyle_behavior_log(app_with_health_wellness, lifestyle):
+    """Clearing previews first and ends in "not recorded", not in a no"""
+    tool = "clear_lifestyle_behavior_log"
+
+    preview = json.loads(await _lifestyle_call(app_with_health_wellness, tool, behavior_id=1))
+    assert preview["status"] == "needs_confirmation"
+    assert preview["entry"] == {"status": "NO"}
+    assert lifestyle.writes == []
+
+    done = json.loads(
+        await _lifestyle_call(app_with_health_wellness, tool, behavior_id=1, confirm=True)
+    )
+    assert done["verified"] is True
+    assert done["saved"] == {"status": "NOT_RECORDED"}
+
+    again = await _lifestyle_call(app_with_health_wellness, tool, behavior_id=1, confirm=True)
+    assert again == f"Alcohol has no entry on {LIFESTYLE_DATE}."
+    assert lifestyle.writes == [("clear", 1, LIFESTYLE_DATE)]
+
+
+@pytest.mark.asyncio
+async def test_clear_lifestyle_behavior_log_exception(
+    app_with_health_wellness, lifestyle, mock_garmin_client
+):
+    mock_garmin_client.clear_lifestyle_behavior_log.side_effect = Exception("API Error")
+
+    data = json.loads(
+        await _lifestyle_call(
+            app_with_health_wellness, "clear_lifestyle_behavior_log", behavior_id=1, confirm=True
+        )
+    )
+
+    assert data["message"] == "Error clearing lifestyle behavior: API Error"

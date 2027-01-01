@@ -6,6 +6,7 @@ import asyncio
 import copy
 import functools
 import inspect
+import math
 import os
 import sys
 import base64
@@ -32,12 +33,15 @@ from garmin_mcp import workouts
 from garmin_mcp import workout_templates
 from garmin_mcp import data_management
 from garmin_mcp import womens_health
+from garmin_mcp import ecg
 from garmin_mcp import nutrition
 from garmin_mcp import workout_builders
 from garmin_mcp import courses
+from garmin_mcp import jet_lag
 from garmin_mcp import activity_analysis
 from garmin_mcp import calendar_events
 from garmin_mcp.tool_annotations import annotations_for
+from garmin_mcp.tool_deadline import ToolDeadlineExceeded, remaining, tool_deadline
 from garmin_mcp.tool_profiles import resolve_tool_profile
 from garmin_mcp.write_errors import _upstream
 
@@ -132,25 +136,48 @@ _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 # disable the bound entirely.
 _DEFAULT_CALL_TIMEOUT = 90.0
 
+# Default limit (seconds) for a whole tool call, which may make many requests.
+# Leaves room below the ~4 min client timeout to return a partial result.
+_DEFAULT_TOOL_TIMEOUT = 180.0
 
-def _resolve_call_timeout() -> float:
-    """Read GARMIN_MCP_CALL_TIMEOUT; fall back to the default on bad/absent input.
+# A request sent just before the tool call's deadline still gets this long
+# (garminconnect's own HTTP timeout), so a write is not abandoned after a
+# second and left in doubt.
+_MIN_REQUEST_TIME = 15.0
 
-    A value <= 0 disables the timeout (returns 0.0).
+
+def _timeout_from_env(name: str, default: float) -> float:
+    """Read a timeout in seconds; <= 0 disables it (returns 0.0).
+
+    Values a thread cannot wait for (inf, nan, huge) are invalid too.
     """
-    raw = os.getenv("GARMIN_MCP_CALL_TIMEOUT")
+    raw = os.getenv(name)
     if raw is None or not raw.strip():
-        return _DEFAULT_CALL_TIMEOUT
+        return default
     try:
         value = float(raw)
+        if math.isnan(value) or value > threading.TIMEOUT_MAX:
+            raise ValueError
     except (TypeError, ValueError):
-        print(
-            f"Invalid GARMIN_MCP_CALL_TIMEOUT {raw!r}; using default "
-            f"{_DEFAULT_CALL_TIMEOUT}s.",
-            file=sys.stderr,
-        )
-        return _DEFAULT_CALL_TIMEOUT
+        print(f"Invalid {name} {raw!r}; using default {default}s.", file=sys.stderr)
+        return default
     return value if value > 0 else 0.0
+
+
+def _resolve_call_timeout() -> float:
+    """Read GARMIN_MCP_CALL_TIMEOUT; fall back to the default on bad/absent input."""
+    return _timeout_from_env("GARMIN_MCP_CALL_TIMEOUT", _DEFAULT_CALL_TIMEOUT)
+
+
+def _resolve_tool_timeout() -> float:
+    """Read GARMIN_MCP_TOOL_TIMEOUT, the limit for a whole tool call.
+
+    The default respects a customised request limit: it is off when that is
+    off, and never shorter than a single request may take.
+    """
+    call_timeout = _resolve_call_timeout()
+    default = max(_DEFAULT_TOOL_TIMEOUT, call_timeout) if call_timeout else 0.0
+    return _timeout_from_env("GARMIN_MCP_TOOL_TIMEOUT", default)
 
 
 class _GarminProxy:
@@ -227,7 +254,23 @@ class _GarminProxy:
                 raise type(exc)(full_msg) from exc
 
         def _call(*args, **kwargs):
-            if not self._timeout:
+            # The request gets its own limit or what is left of the tool
+            # call's (at least _MIN_REQUEST_TIME), whichever is shorter.
+            left = remaining()
+            if left == 0:
+                raise ToolDeadlineExceeded(
+                    f"The tool call ran out of time, so Garmin request '{name}' "
+                    f"was not sent. Ask for less at once. (Adjust with "
+                    f"GARMIN_MCP_TOOL_TIMEOUT, or set it to 0 to disable the limit.)",
+                    sent=False,
+                )
+            timeout = self._timeout
+            deadline_first = False
+            if left is not None:
+                left = max(left, _MIN_REQUEST_TIME)
+                if not timeout or left < timeout:
+                    timeout, deadline_first = left, True
+            if not timeout:
                 return _invoke(*args, **kwargs)
 
             # Run on a daemon thread and join with a timeout. The worker's
@@ -245,12 +288,22 @@ class _GarminProxy:
                 target=_worker, name=f"garmin-call:{name}", daemon=True
             )
             worker.start()
-            worker.join(self._timeout)
+            worker.join(timeout)
             if worker.is_alive():
+                if deadline_first:
+                    raise ToolDeadlineExceeded(
+                        f"The tool call ran out of time while waiting for Garmin "
+                        f"request '{name}', which was abandoned. For a change, "
+                        f"first check whether it was saved. (Adjust with "
+                        f"GARMIN_MCP_TOOL_TIMEOUT, or set it to 0 to disable the "
+                        f"limit.)",
+                        sent=True,
+                    )
                 raise TimeoutError(
                     f"Garmin request '{name}' did not return within "
                     f"{self._timeout:g}s and was abandoned. This is usually a "
-                    f"transient stall on Garmin's side — please try again. "
+                    f"transient stall on Garmin's side. A read can simply be "
+                    f"tried again; for a change, first check whether it was saved. "
                     f"(Adjust with GARMIN_MCP_CALL_TIMEOUT, or set it to 0 to "
                     f"disable the limit.)"
                 )
@@ -395,9 +448,10 @@ class _PendingGarminClient:
         return "failed" if self._login_error is not None else "ready"
 
     def __getattr__(self, name):
-        if not self._ready.wait(self._timeout if self._timeout else None):
+        limits = [t for t in (self._timeout or None, remaining()) if t is not None]
+        if not self._ready.wait(min(limits, default=None)):
             raise RuntimeError(
-                f"Garmin login did not finish within {self._timeout:g}s. "
+                f"Garmin login did not finish within {min(limits):.0f}s. "
                 "Run 'garmin-mcp-auth' to verify your credentials, then "
                 "restart the server."
             )
@@ -440,7 +494,7 @@ def _parse_transport_config() -> tuple[str, str, int]:
     # Bind to loopback by default: the HTTP transport performs no authentication,
     # so a 0.0.0.0 default would expose full read/write access to the user's
     # Garmin account to the whole network. Opt in explicitly with GARMIN_MCP_HOST.
-    http_host = os.getenv("GARMIN_MCP_HOST", "127.0.0.1")
+    http_host = os.getenv("GARMIN_MCP_HOST", "").strip() or "127.0.0.1"
     http_port = int(os.getenv("GARMIN_MCP_PORT", "8000"))
     return transport, http_host, http_port
 
@@ -478,17 +532,24 @@ def _off_event_loop(fn):
     up to GARMIN_MCP_CALL_TIMEOUT. FastMCP awaits the tool coroutine on its
     own event loop, so that join stalled every other request, including the
     MCP ping, for the length of the Garmin call (#338). The coroutine is
-    driven to completion on a worker thread instead. The proxy's timeout is
-    unchanged, and tools keep their signature and docstring for the schema.
+    driven to completion on a worker thread instead. Tools keep their
+    signature and docstring for the schema.
+
+    The tool call's overall deadline starts here, before waiting for a thread,
+    because the client's own timeout is already running. anyio copies the
+    context, and with it the deadline, to the worker thread.
     """
     if not inspect.iscoroutinefunction(fn):
         return fn
 
+    tool_timeout = _resolve_tool_timeout()
+
     @functools.wraps(fn)
     async def run_off_loop(*args, **kwargs):
-        return await anyio.to_thread.run_sync(
-            lambda: asyncio.run(fn(*args, **kwargs))
-        )
+        with tool_deadline(tool_timeout):
+            return await anyio.to_thread.run_sync(
+                lambda: asyncio.run(fn(*args, **kwargs))
+            )
 
     return run_off_loop
 
@@ -620,6 +681,12 @@ def init_api(email, password, tokenstore=None, tokenstore_base64=None, is_cn=Non
         # message hid all of that (#335).
         token_problem = token_utils.describe_token_failure(tokenstore, token_error)
 
+        # New tokens could not be saved here either, so do not spend a
+        # rate-limited password login on every server start.
+        if token_utils.describe_token_symlink(tokenstore, saving=True):
+            print(f"ERROR: {token_problem}\nThen restart your MCP client.\n", file=sys.stderr)
+            return None
+
         # The server never prompts for credentials; a TTY does not supply them.
         if not email or not password:
             print(
@@ -655,11 +722,10 @@ def init_api(email, password, tokenstore=None, tokenstore_base64=None, is_cn=Non
                 mfa_code = get_mfa()
                 garmin.resume_login(result2, mfa_code)
             # Save Oauth1 and Oauth2 token files to directory for next login
-            garmin.client.dump(tokenstore)
-            # Restrict the freshly written tokens to owner-only. These are
-            # ~6-month bearer credentials; the default umask would otherwise
-            # leave them world-readable on multi-user hosts.
-            token_utils.secure_token_dir(tokenstore)
+            # and restrict them to owner-only. These are ~6-month bearer
+            # credentials; the default umask would otherwise leave them
+            # world-readable on multi-user hosts.
+            token_utils.save_tokens(garmin.client, tokenstore)
             print(
                 f"Oauth tokens stored in '{tokenstore}' directory for future use. (first method)\n",
                 file=sys.stderr,
@@ -747,8 +813,8 @@ def main():
     # breaks the MCP stdio framing that Claude Desktop and other clients expect.
     # Force binary-transparent newlines so JSON messages arrive intact.
     if sys.platform == "win32":
-        import io
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, newline="\n")
+        # In place: a second TextIOWrapper would close the shared buffer when freed.
+        sys.stdout.reconfigure(newline="\n")
 
     # Garmin login (init_api) runs on a background thread below so it can't
     # block the MCP handshake (issue #255). That thread may still emit
@@ -796,9 +862,11 @@ def main():
     workouts.configure(garmin_client)
     data_management.configure(garmin_client)
     womens_health.configure(garmin_client)
+    ecg.configure(garmin_client)
     nutrition.configure(garmin_client)
     workout_builders.configure(garmin_client)
     courses.configure(garmin_client)
+    jet_lag.configure(garmin_client)
     activity_analysis.configure(garmin_client)
     calendar_events.configure(garmin_client)
 
@@ -837,9 +905,11 @@ def main():
     app = workouts.register_tools(app)
     app = data_management.register_tools(app)
     app = womens_health.register_tools(app)
+    app = ecg.register_tools(app)
     app = nutrition.register_tools(app)
     app = workout_builders.register_tools(app)
     app = courses.register_tools(app)
+    app = jet_lag.register_tools(app)
     app = activity_analysis.register_tools(app)
     app = calendar_events.register_tools(app)
 

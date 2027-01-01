@@ -7,17 +7,105 @@ import datetime
 import math
 import re
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
-from garminconnect import (
-    GarminConnectAuthenticationError,
-    GarminConnectConnectionError,
-    GarminConnectTooManyRequestsError,
-)
+
+from garmin_mcp.ids import validate_date
+from garmin_mcp.request_errors import should_stop
+from garmin_mcp.tool_deadline import ToolDeadlineExceeded, partial_range
+from .write_errors import WriteTracker, _upstream
 
 # The garmin_client will be set by the main file
 garmin_client = None
 
 # Cache for activity type mapping
 _activity_type_cache: Optional[Dict[int, str]] = None
+
+
+# Bounds for power-zone writes. FTP covers everything from a beginner's
+# running power to a track sprinter's; floors allow zone 7 at ~150% of the
+# highest accepted FTP.
+_FTP_MIN_WATTS = 30
+_FTP_MAX_WATTS = 2000
+_POWER_FLOOR_MAX_WATTS = 3000
+
+
+def _normalize_power_zone_sport(sport: str) -> str:
+    """Convert a caller-friendly sport name to Garmin's uppercase sport key."""
+    if not isinstance(sport, str):
+        raise ValueError("sport must be a Garmin sport key such as CYCLING or RUNNING")
+    normalized = sport.strip().upper().replace("-", "_").replace(" ", "_")
+    if not re.fullmatch(r"[A-Z][A-Z_]*", normalized):
+        raise ValueError("sport must be a Garmin sport key such as CYCLING or RUNNING")
+    return normalized
+
+
+def _power_zone_count(config: Dict[str, Any]) -> int:
+    """Return how many consecutive zoneNFloor fields a sport object carries."""
+    count = 0
+    while f"zone{count + 1}Floor" in config:
+        count += 1
+    return count
+
+
+def _power_zone_summary(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields set_power_zones can change, for previews and read-back checks."""
+    count = _power_zone_count(config)
+    return {
+        "functionalThresholdPower": config.get("functionalThresholdPower"),
+        "zone_floors": [config.get(f"zone{zone}Floor") for zone in range(1, count + 1)],
+    }
+
+
+def _is_whole_number(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_power_zone_update(
+    functional_threshold_power: Optional[int],
+    zone_floors: Optional[List[int]],
+    zone_count: int,
+) -> None:
+    """Validate the requested FTP and zone floors before any write."""
+    if functional_threshold_power is not None and (
+        not _is_whole_number(functional_threshold_power)
+        or not _FTP_MIN_WATTS <= functional_threshold_power <= _FTP_MAX_WATTS
+    ):
+        raise ValueError(
+            f"functional_threshold_power must be an integer from {_FTP_MIN_WATTS} "
+            f"to {_FTP_MAX_WATTS} watts"
+        )
+    if zone_floors is None:
+        return
+    if zone_count == 0:
+        raise ValueError("this sport's power-zone profile has no zone floors to update")
+    if len(zone_floors) != zone_count:
+        raise ValueError(
+            f"zone_floors must contain exactly {zone_count} values, one per zone "
+            f"(Z1..Z{zone_count}), got {len(zone_floors)}"
+        )
+    if any(
+        not _is_whole_number(floor) or not 0 <= floor <= _POWER_FLOOR_MAX_WATTS
+        for floor in zone_floors
+    ):
+        raise ValueError(
+            f"zone floors must be integer watts from 0 to {_POWER_FLOOR_MAX_WATTS}"
+        )
+    if any(lower >= upper for lower, upper in zip(zone_floors, zone_floors[1:])):
+        raise ValueError("zone floors must be strictly increasing")
+
+
+def _find_power_zone_config(zones: Any, sport_key: str) -> Optional[Dict[str, Any]]:
+    """Return the sport object matching ``sport_key`` from get_power_zones()."""
+    if not isinstance(zones, list):
+        # Not a ValueError: a bad Garmin response is not a caller input error.
+        raise RuntimeError("Garmin returned an unexpected power-zone response")
+    return next(
+        (
+            zone for zone in zones
+            if isinstance(zone, dict)
+            and str(zone.get("sport") or "").upper() == sport_key
+        ),
+        None,
+    )
 
 
 def configure(client):
@@ -280,16 +368,11 @@ def _get_max_metrics_range(
 def _is_fatal_trend_error(exc: Exception) -> bool:
     """Stop endpoint fallbacks for authentication, rate limits, or outages.
 
-    garminconnect 0.3.2 wraps all HTTP statuses in connection errors, carrying
-    the status in the message rather than on a response object.
+    Unlike a batch of separate items, a trend asks one endpoint about one day
+    after another, so any server error counts as an outage.
     """
-    if isinstance(exc, (GarminConnectAuthenticationError, GarminConnectTooManyRequestsError)):
-        return True
-    match = re.search(r"\bAPI Error (\d{3})\b", str(exc))
-    status = int(match.group(1)) if match else None
-    if status is not None:
-        return status in (401, 429) or status >= 500
-    return isinstance(exc, GarminConnectConnectionError)
+    status, _ = _upstream(exc)
+    return should_stop(exc) or (status is not None and status >= 500)
 
 
 def _is_forbidden_error(exc: Exception) -> bool:
@@ -1110,6 +1193,307 @@ def register_tools(app):
             return f"Error retrieving cycling FTP data: {str(e)}"
 
     @app.tool()
+    async def get_power_zones(sport: Optional[str] = None) -> str:
+        """Get the user's saved power training zones and FTP per sport.
+
+        Garmin stores one power-zone profile per sport (for example CYCLING
+        and RUNNING), each with its functional threshold power
+        (functionalThresholdPower, watts) and the floor of every zone
+        (zone1Floor, zone2Floor, ...). With no sport, this returns every
+        profile; pass a sport key to return just that one.
+
+        Args:
+            sport: Optional Garmin sport key such as cycling or running.
+        """
+        try:
+            if sport is None:
+                zones = garmin_client.get_power_zones()
+                if not zones:
+                    return "No power zones found"
+                return json.dumps(zones, indent=2)
+
+            sport_key = _normalize_power_zone_sport(sport)
+            zones = garmin_client.get_power_zones_for_sport(sport_key)
+            if not zones:
+                return f"No power zones found for sport {sport_key}"
+            return json.dumps(zones, indent=2)
+        except Exception as e:
+            return f"Error retrieving power zones: {str(e)}"
+
+    @app.tool()
+    async def set_power_zones(
+        sport: str,
+        functional_threshold_power: Optional[int] = None,
+        zone_floors: Optional[List[int]] = None,
+        scale_floors: bool = False,
+        confirm: bool = False,
+    ) -> str:
+        """Set the FTP and/or power-zone floors for one sport.
+
+        WARNING: This mutates the user's Garmin Connect account configuration.
+        Call once with confirm=false (the default) to preview the before/after
+        values, then call again with confirm=true to write them.
+
+        Garmin stores power zones per sport. The saved profiles are read
+        first and sent back with only the requested sport's fields changed,
+        so every other sport and every field you do not change is preserved.
+        Zone floors are absolute watts (zone1Floor..zoneNFloor, the same
+        convention as the BPM floors of heart-rate zones), not percentages of
+        FTP. This tool does not recalculate the floors when the FTP changes:
+        pass zone_floors too if they should move with it, or set scale_floors
+        to move them proportionally. The change affects
+        future activities only; recorded activities keep the zones they were
+        recorded with.
+
+        After writing, the profile is read back. The result says verified=true
+        when Garmin returns the submitted values, or verified=false with the
+        mismatching fields (or the confirmation error) when the write was
+        accepted but could not be confirmed, including when another sport's
+        profile changed or disappeared. For an FTP-only update only the FTP
+        is checked; floors Garmin changed on its own are reported as
+        floor_changes. Re-read with get_power_zones
+        before another update in that case.
+
+        Args:
+            sport: Garmin sport key whose zones to change, e.g. cycling.
+            functional_threshold_power: New FTP in watts (30 to 2000).
+            zone_floors: Strictly increasing floor of each zone in watts,
+                         [Z1, Z2, ...], one value per zone the sport's profile
+                         has (Garmin normally uses seven).
+            scale_floors: Scale the saved floors proportionally to the FTP
+                         change (new floor = old floor * new FTP / current
+                         FTP, rounded half-up to whole watts; neighbouring
+                         floors that round together are bumped to stay
+                         strictly increasing). The saved floors must already
+                         be strictly increasing: a flat or decreasing saved
+                         profile is rejected, so pass zone_floors explicitly
+                         for it. Requires functional_threshold_power and
+                         cannot be combined with zone_floors. Default false
+                         leaves the floors unchanged.
+            confirm: Set true after reviewing the preview to write the change.
+        """
+        if (
+            functional_threshold_power is None
+            and zone_floors is None
+            and not scale_floors
+        ):
+            return (
+                "No fields to update — supply functional_threshold_power, "
+                "zone_floors, scale_floors, or a combination."
+            )
+
+        tracker = WriteTracker("set_power_zones", "Error updating power zones")
+        try:
+            sport_key = _normalize_power_zone_sport(sport)
+            zones = garmin_client.get_power_zones()
+            current = _find_power_zone_config(zones, sport_key)
+            if current is None:
+                available = sorted(
+                    str(zone.get("sport"))
+                    for zone in zones
+                    if isinstance(zone, dict) and zone.get("sport")
+                )
+                return (
+                    f"No power-zone profile found for sport {sport_key}. "
+                    f"Available sports: {', '.join(available) or 'none'}."
+                )
+
+            zone_count = _power_zone_count(current)
+            scale_ratio: Optional[float] = None
+            if scale_floors:
+                if zone_floors is not None:
+                    raise ValueError("pass either zone_floors or scale_floors, not both")
+                if functional_threshold_power is None:
+                    raise ValueError(
+                        "scale_floors needs functional_threshold_power: it scales the "
+                        "saved floors to the new FTP"
+                    )
+                current_ftp = current.get("functionalThresholdPower")
+                if not _is_whole_number(current_ftp) or current_ftp <= 0:
+                    raise ValueError(
+                        "cannot scale zone floors: the saved profile has no usable "
+                        "functionalThresholdPower; pass zone_floors explicitly"
+                    )
+                if zone_count == 0:
+                    raise ValueError(
+                        "this sport's power-zone profile has no zone floors to scale"
+                    )
+                scale_ratio = functional_threshold_power / current_ftp
+                scaled: List[int] = []
+                previous_saved: Optional[int] = None
+                for zone in range(1, zone_count + 1):
+                    floor = current.get(f"zone{zone}Floor")
+                    if not _is_whole_number(floor):
+                        raise ValueError(
+                            f"cannot scale zone floors: zone{zone}Floor is not a whole "
+                            "number of watts; pass zone_floors explicitly"
+                        )
+                    if previous_saved is not None and floor <= previous_saved:
+                        # Scaling preserves order, so a flat or decreasing saved
+                        # profile would come back as fabricated consecutive watts
+                        # (0, 1, 2, ...). Reject it and ask for explicit floors
+                        # instead of bumping.
+                        raise ValueError(
+                            f"cannot scale zone floors: the saved profile is not "
+                            f"strictly increasing (zone{zone - 1}Floor="
+                            f"{previous_saved}, zone{zone}Floor={floor}); pass "
+                            "zone_floors explicitly"
+                        )
+                    previous_saved = floor
+                    # Exact integer round-half-up: float drift could otherwise move a
+                    # floor by a watt at .5 boundaries versus the documented formula.
+                    value = (
+                        2 * floor * functional_threshold_power + current_ftp
+                    ) // (2 * current_ftp)
+                    if scaled and value <= scaled[-1]:
+                        # A small ratio can collapse neighbouring floors; keep them
+                        # strictly increasing so the written profile stays valid.
+                        value = scaled[-1] + 1
+                    scaled.append(value)
+                if scaled and scaled[-1] > _POWER_FLOOR_MAX_WATTS:
+                    raise ValueError(
+                        f"scaled zone floors exceed {_POWER_FLOOR_MAX_WATTS} W; "
+                        "pass zone_floors explicitly"
+                    )
+                zone_floors = scaled
+            _validate_power_zone_update(functional_threshold_power, zone_floors, zone_count)
+
+            updated = dict(current)
+            if functional_threshold_power is not None:
+                updated["functionalThresholdPower"] = functional_threshold_power
+            if zone_floors is not None:
+                for zone, floor in enumerate(zone_floors, start=1):
+                    updated[f"zone{zone}Floor"] = floor
+
+            before = _power_zone_summary(current)
+            after = _power_zone_summary(updated)
+            if before == after:
+                return json.dumps({
+                    "status": "no_change",
+                    "sport": sport_key,
+                    "current": before,
+                    "message": "The requested values match the saved profile; nothing was written.",
+                }, indent=2)
+
+            updated["changeState"] = "CHANGED"
+
+            if not confirm:
+                preview = {
+                    "status": "needs_confirmation",
+                    "sport": sport_key,
+                    "before": before,
+                    "after": after,
+                    "message": (
+                        "This changes the account's power zones for future activities. "
+                        "Call again with confirm=true to proceed."
+                    ),
+                }
+                if functional_threshold_power is not None and zone_floors is None:
+                    preview["note"] = (
+                        "Only the FTP changes; the zone floors stay at their current watt values."
+                    )
+                elif scale_floors:
+                    preview["note"] = (
+                        f"Zone floors scale with the FTP change (x{scale_ratio:g}, "
+                        f"whole watts, kept strictly increasing): "
+                        f"{before['zone_floors']} -> {after['zone_floors']}."
+                    )
+                return json.dumps(preview, indent=2)
+
+            # The endpoint is PUT .../powerZones/all and was only verified
+            # with the full list, so send every profile just read with only
+            # the target sport replaced; a one-sport list might replace the
+            # whole collection.
+            others_before = {
+                str(zone.get("sport")).upper(): _power_zone_summary(zone)
+                for zone in zones
+                if isinstance(zone, dict) and zone.get("sport") and zone is not current
+            }
+            payload = [updated if zone is current else zone for zone in zones]
+            tracker.sending()
+            garmin_client.update_power_zones(payload)
+            tracker.committed()
+
+            try:
+                saved_zones = garmin_client.get_power_zones()
+                confirmed = _find_power_zone_config(saved_zones, sport_key)
+                if confirmed is None:
+                    raise ValueError(f"No {sport_key} power-zone profile was present on read-back")
+            except Exception as e:
+                return json.dumps({
+                    "status": "success",
+                    "write_committed": True,
+                    "verified": False,
+                    "sport": sport_key,
+                    "message": "Garmin accepted the update, but the saved profile could not be confirmed. Re-read the profile before another update.",
+                    "confirmation_error": str(e),
+                    "submitted_configuration": updated,
+                }, indent=2)
+
+            other_sport_changes = {}
+            for other_key, other_before in others_before.items():
+                other_saved = _find_power_zone_config(saved_zones, other_key)
+                other_after = (
+                    _power_zone_summary(other_saved) if other_saved is not None else None
+                )
+                if other_after != other_before:
+                    other_sport_changes[other_key] = {
+                        "before": other_before,
+                        "saved": other_after,
+                    }
+            if other_sport_changes:
+                return json.dumps({
+                    "status": "success",
+                    "write_committed": True,
+                    "verified": False,
+                    "sport": sport_key,
+                    "message": "Garmin accepted the update, but other sports' power zones changed or disappeared. Re-read all profiles with get_power_zones and restore them if needed.",
+                    "other_sport_changes": other_sport_changes,
+                    "saved_configuration": confirmed,
+                }, indent=2)
+
+            saved = _power_zone_summary(confirmed)
+            ftp_only = zone_floors is None
+            if ftp_only:
+                mismatch = (
+                    saved["functionalThresholdPower"] != after["functionalThresholdPower"]
+                )
+            else:
+                mismatch = saved != after
+            if mismatch:
+                return json.dumps({
+                    "status": "success",
+                    "write_committed": True,
+                    "verified": False,
+                    "sport": sport_key,
+                    "message": "Garmin accepted the update, but the saved values differ from the submitted ones. Re-read the profile before another update.",
+                    "submitted": after,
+                    "saved": saved,
+                    "saved_configuration": confirmed,
+                }, indent=2)
+            result = {
+                "status": "success",
+                "write_committed": True,
+                "verified": True,
+                "sport": sport_key,
+                "before": before,
+                "saved_configuration": confirmed,
+            }
+            if ftp_only and saved["zone_floors"] != after["zone_floors"]:
+                result["floor_changes"] = {
+                    "submitted": after["zone_floors"],
+                    "saved": saved["zone_floors"],
+                    "note": "Garmin changed the zone floors after the FTP update.",
+                }
+            return json.dumps(result, indent=2)
+        except ValueError as e:
+            if tracker.sent:
+                return tracker.error(e)
+            return f"Invalid power-zone settings: {str(e)}"
+        except Exception as e:
+            return tracker.error(e)
+
+    @app.tool()
     async def get_lactate_threshold(
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
@@ -1231,6 +1615,7 @@ def register_tools(app):
             date: Date in YYYY-MM-DD format
         """
         try:
+            validate_date(date, "date")
             result = garmin_client.request_reload(date)
             return json.dumps(result, indent=2)
         except Exception as e:
@@ -1248,10 +1633,13 @@ def register_tools(app):
         load range) to judge whether load is building steadily or spiking.
 
         Days on which the device produced no new training-status record are omitted rather than
-        filled with the previous day's values.
+        filled with the previous day's values. If that device is not the primary tracker, such a
+        day still returns the tracker's own acute load when there is one.
 
         Recommended range: 4-8 weeks. Maximum: 90 days.
         Empty days are skipped; a failed daily request returns an error.
+        If the time limit is reached, returns the days read so far with
+        continue_from, the start_date for the next call.
 
         Args:
             start_date: Start date in YYYY-MM-DD format
@@ -1271,6 +1659,7 @@ def register_tools(app):
             return "end_date must be on or after start_date."
 
         trend = []
+        partial: Dict[str, Any] = {}
         try:
             devices = garmin_client.get_devices()
         except Exception as e:
@@ -1295,12 +1684,14 @@ def register_tools(app):
                     )
                     # mostRecentTrainingStatus is the latest record as of
                     # date_str. When the device did not sync or recompute that
-                    # day, the record carries an earlier calendarDate; skip it
-                    # instead of relabelling yesterday's values as today's.
+                    # day, the record carries an earlier calendarDate; drop it
+                    # instead of relabelling yesterday's values as today's. The
+                    # tracker's readiness load, read below, has its own date.
                     record_date = status_data.get("calendarDate")
-                    if isinstance(record_date, str) and record_date[:10] != date_str:
-                        current += datetime.timedelta(days=1)
-                        continue
+                    is_stale = isinstance(record_date, str) and record_date[:10] != date_str
+                    if is_stale:
+                        data = status_data = {}
+                        reporting_id = reporting_name = None
                     atl_dto = status_data.get("acuteTrainingLoadDTO") or {}
                     most_recent_vo2 = data.get("mostRecentVO2Max") or {}
                     vo2_data = most_recent_vo2.get("generic") or {}
@@ -1321,7 +1712,9 @@ def register_tools(app):
                                 readiness, date_str, _primary_device_id(devices)
                             )
                         except Exception as e:
-                            if _is_fatal_trend_error(e):
+                            if _is_fatal_trend_error(e) or isinstance(
+                                e, ToolDeadlineExceeded
+                            ):
                                 raise
                             atl, readiness_reason = None, "readiness_unavailable"
                             entry["readiness_error"] = str(e)
@@ -1329,7 +1722,7 @@ def register_tools(app):
                         acwr = None
                         if atl is not None:
                             entry["atl_source"] = "training_readiness"
-                        else:
+                        elif not is_stale or "readiness_error" in entry:
                             entry["atl_source"] = "unavailable"
                             entry["atl_unavailable_reason"] = readiness_reason
                     if atl is not None:
@@ -1369,16 +1762,20 @@ def register_tools(app):
                     if len(entry) > 1:  # has more than just date
                         trend.append(entry)
             except Exception as e:
+                if isinstance(e, ToolDeadlineExceeded) and current > start:
+                    partial = partial_range(date_str, end_date)
+                    break
                 return f"Error retrieving training load data for {date_str}: {e}"
             current += datetime.timedelta(days=1)
 
-        if not trend:
+        if not trend and not partial:
             return f"No training load data found between {start_date} and {end_date}."
 
         return json.dumps({
             "start_date": start_date,
             "end_date": end_date,
             "days_with_data": len(trend),
+            **partial,
             "trend": trend,
         }, indent=2)
 
@@ -1500,6 +1897,8 @@ def register_tools(app):
 
         Recommended range: 7-21 days. Maximum: 30 days.
         Empty days are skipped; a failed daily request returns an error.
+        If the time limit is reached, returns the days read so far with
+        continue_from, the start_date for the next call.
 
         Args:
             start_date: Start date in YYYY-MM-DD format
@@ -1519,6 +1918,7 @@ def register_tools(app):
             return "end_date must be on or after start_date."
 
         trend = []
+        partial: Dict[str, Any] = {}
         current = start
         while current <= end:
             date_str = current.isoformat()
@@ -1545,10 +1945,13 @@ def register_tools(app):
                     if len(entry) > 1:
                         trend.append(entry)
             except Exception as e:
+                if isinstance(e, ToolDeadlineExceeded) and current > start:
+                    partial = partial_range(date_str, end_date)
+                    break
                 return f"Error retrieving HRV data for {date_str}: {e}"
             current += datetime.timedelta(days=1)
 
-        if not trend:
+        if not trend and not partial:
             return f"No HRV data found between {start_date} and {end_date}."
 
         # Compute the period average from the available nightly values
@@ -1561,6 +1964,7 @@ def register_tools(app):
             "start_date": start_date,
             "end_date": end_date,
             "days_with_data": len(trend),
+            **partial,
             "period_avg_hrv_ms": rolling_avg,
             "trend": trend,
         }, indent=2)
@@ -1584,13 +1988,16 @@ def register_tools(app):
         activity). Days in between carry the last known value forward and are marked
         with "carried_forward": true, matching the trend chart in Garmin Connect.
         Dated status values retain their measurement date. data_points counts
-        displayed days, including carried-forward values.
+        displayed days, including carried-forward values. latest_measured_date
+        is the last recompute day, which can fall before start_date.
 
         If historical values are unavailable, the current profile estimate is returned
         separately and is not represented as a historical trend point.
         Endpoint-specific failures remain visible in request_errors when a
         fallback succeeds. Authentication, rate-limit, and connection failures
         stop the request.
+        If the time limit is reached, returns the days read so far with
+        continue_from, the start_date for the next call.
 
         Garmin keeps separate running and cycling VO2 max series. The
         response's "sport" says which one the trend is. "auto" (default)
@@ -1622,6 +2029,7 @@ def register_tools(app):
             "cycling": [],
         }
         request_errors = []
+        partial: Dict[str, Any] = {}
 
         def add_measurements(measurement_date, measurements, source):
             for sport, vo2 in measurements.items():
@@ -1684,7 +2092,10 @@ def register_tools(app):
                         if not measurements:
                             break
                 except Exception as e:
-                    if _is_fatal_trend_error(e):
+                    if isinstance(e, ToolDeadlineExceeded) and current > start:
+                        partial = partial_range(date_str, end_date)
+                        break
+                    if _is_fatal_trend_error(e) or isinstance(e, ToolDeadlineExceeded):
                         return f"Error retrieving VO2 max data for {date_str}: {e}"
                     request_errors.append({"source": method_name, "date": date_str, "error": str(e)})
                     continue
@@ -1693,14 +2104,19 @@ def register_tools(app):
                 source = method_name
                 break
 
+            if partial:
+                # Carry values forward only up to the last day that was read.
+                end = current - datetime.timedelta(days=1)
+                break
             add_measurements(date_str, measurements, source)
             current += datetime.timedelta(days=1)
 
         def summarize(series_sport):
-            trend = [
-                entry for entry in _build_vo2_trend_series(histories[series_sport], end)
-                if entry["date"] >= start_date
-            ]
+            series = _build_vo2_trend_series(histories[series_sport], end)
+            trend = [entry for entry in series if entry["date"] >= start_date]
+            # The last real recompute, which can precede the range when the
+            # whole range is carried forward.
+            measured = [entry for entry in series if not entry.get("carried_forward")]
             first_vo2 = trend[0]["vo2_max"] if trend else None
             latest_vo2 = trend[-1]["vo2_max"] if trend else None
             change = (
@@ -1712,6 +2128,7 @@ def register_tools(app):
                 "data_points": len(trend),
                 "first_vo2_max": first_vo2,
                 "latest_vo2_max": latest_vo2,
+                "latest_measured_date": measured[-1]["date"] if measured else None,
                 "change": change,
                 "trend": trend,
             }
@@ -1732,7 +2149,7 @@ def register_tools(app):
 
         current_estimate = None
         current_sport = None
-        if not any(summary["trend"] for summary in summaries.values()):
+        if not partial and not any(summary["trend"] for summary in summaries.values()):
             try:
                 profile = garmin_client.get_user_profile()
             except Exception as e:
@@ -1761,6 +2178,7 @@ def register_tools(app):
         response: Dict[str, Any] = {
             "start_date": start_date,
             "end_date": end_date,
+            **partial,
         }
         if sport == "both":
             response["sport"] = "both"
@@ -1795,6 +2213,8 @@ def register_tools(app):
 
         Recommended range: 7-21 days. Maximum: 30 days.
         Empty days are skipped; a failed daily request returns an error.
+        If the time limit is reached, returns the days read so far with
+        continue_from, the start_date for the next call.
 
         Args:
             start_date: Start date in YYYY-MM-DD format
@@ -1814,6 +2234,7 @@ def register_tools(app):
             return "end_date must be on or after start_date."
 
         trend = []
+        partial: Dict[str, Any] = {}
         current = start
         while current <= end:
             date_str = current.isoformat()
@@ -1836,10 +2257,13 @@ def register_tools(app):
                     if len(entry) > 1:
                         trend.append(entry)
             except Exception as e:
+                if isinstance(e, ToolDeadlineExceeded) and current > start:
+                    partial = partial_range(date_str, end_date)
+                    break
                 return f"Error retrieving respiration data for {date_str}: {e}"
             current += datetime.timedelta(days=1)
 
-        if not trend:
+        if not trend and not partial:
             return f"No respiration data found between {start_date} and {end_date}."
 
         sleep_values = [e["avg_sleep_breaths_per_min"] for e in trend if "avg_sleep_breaths_per_min" in e]
@@ -1849,6 +2273,7 @@ def register_tools(app):
             "start_date": start_date,
             "end_date": end_date,
             "days_with_data": len(trend),
+            **partial,
             "period_avg_sleep_breaths_per_min": avg_sleep_overall,
             "trend": trend,
         }, indent=2)
